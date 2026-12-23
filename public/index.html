@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HM-4 Studio — parametric avatar generator</title>
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0; padding: 20px; background: #f6f3ec; color: #26221c; }
+  @media (prefers-color-scheme: dark) { body { background: #1d1b18; color: #ece7dd; } .card { background: #292621 !important; border-color: #3d3933 !important; } }
+  header { max-width: 1080px; margin: 0 auto 16px; }
+  h1 { margin: 0 0 4px; font-size: 26px; }
+  header p { margin: 0; opacity: 0.75; }
+  main { max-width: 1080px; margin: 0 auto; display: grid; grid-template-columns: minmax(280px, 420px) 1fr; gap: 16px; align-items: start; }
+  @media (max-width: 760px) { main { grid-template-columns: 1fr; } }
+  .card { background: #fffdf8; border: 1px solid #e2dacb; border-radius: 12px; padding: 16px; }
+  #preview svg { width: 100%; height: auto; display: block; border-radius: 8px; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+  button, select, input[type="text"] { font: inherit; padding: 7px 10px; border-radius: 8px; border: 1px solid #c9c0ab; background: transparent; color: inherit; }
+  button { cursor: pointer; }
+  button.primary { background: #3e6b8f; border-color: #3e6b8f; color: #fff; }
+  .control { display: grid; grid-template-columns: 130px 1fr 52px; align-items: center; gap: 10px; padding: 4px 0; }
+  .control label { font-size: 13px; }
+  .control output { font-size: 12px; text-align: right; font-variant-numeric: tabular-nums; opacity: 0.8; }
+  .control input[type="color"] { width: 52px; height: 28px; padding: 0; border: none; background: none; }
+  h2 { font-size: 15px; margin: 14px 0 6px; }
+  h2:first-child { margin-top: 0; }
+  #status { font-size: 13px; opacity: 0.75; min-height: 18px; margin-top: 10px; }
+  textarea { width: 100%; min-height: 90px; font-family: ui-monospace, monospace; font-size: 12px; border-radius: 8px; padding: 8px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>HM-4 Studio</h1>
+  <p>Parametric 2D avatar generator. Move the sliders, or start from a preset or a seed — the same parameters always produce the same face.</p>
+</header>
+<main>
+  <section class="card">
+    <div id="preview" aria-live="polite"></div>
+    <div class="row">
+      <select id="preset" aria-label="Preset"></select>
+      <input type="text" id="seed" value="hm4" size="10" aria-label="Seed">
+      <button id="random" type="button">From seed</button>
+    </div>
+    <div class="row">
+      <button id="download-svg" class="primary" type="button">Download SVG</button>
+      <button id="download-json" type="button">Download recipe JSON</button>
+    </div>
+    <div id="status"></div>
+    <h2>Recipe</h2>
+    <textarea id="recipe" readonly></textarea>
+  </section>
+  <section class="card">
+    <h2>Shape &amp; expression</h2>
+    <div id="numbers"></div>
+    <h2>Style</h2>
+    <div id="enums"></div>
+    <h2>Colours</h2>
+    <div id="colors"></div>
+  </section>
+</main>
+<script>
+'use strict';
+const state = { schema: null, params: {}, svg: '', recipe: null };
+const $ = (id) => document.getElementById(id);
+let timer = null;
+
+async function post(path, body) {
+  const res = await fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || ('request failed: ' + res.status));
+  return data;
+}
+
+function scheduleRender() {
+  clearTimeout(timer);
+  timer = setTimeout(render, 60);
+}
+
+async function render() {
+  try {
+    const result = await post('/api/generate', { params: state.params });
+    state.svg = result.svg;
+    state.recipe = result.recipe;
+    state.params = result.params;
+    $('preview').innerHTML = result.svg;
+    $('recipe').value = JSON.stringify(result.recipe, null, 2);
+    $('status').textContent = result.issues.length
+      ? result.issues.map((i) => i.message).join(' ')
+      : '';
+    syncControls();
+  } catch (error) {
+    $('status').textContent = error.message;
+  }
+}
+
+function syncControls() {
+  for (const [name, spec] of Object.entries(state.schema.parameters)) {
+    const input = document.querySelector('[data-param="' + name + '"]');
+    if (!input) continue;
+    if (spec.type === 'color' && state.params[name] === 'transparent') continue;
+    input.value = state.params[name];
+    const out = document.querySelector('[data-out="' + name + '"]');
+    if (out) out.textContent = spec.type === 'number' ? Number(state.params[name]).toFixed(2) : state.params[name];
+  }
+}
+
+function buildControls() {
+  for (const [name, spec] of Object.entries(state.schema.parameters)) {
+    const row = document.createElement('div');
+    row.className = 'control';
+    const label = document.createElement('label');
+    label.textContent = spec.label;
+    label.htmlFor = 'ctl-' + name;
+    row.appendChild(label);
+
+    let input;
+    if (spec.type === 'number') {
+      input = document.createElement('input');
+      input.type = 'range';
+      input.min = spec.min; input.max = spec.max; input.step = spec.step;
+      input.addEventListener('input', () => {
+        state.params[name] = Number(input.value);
+        scheduleRender();
+      });
+    } else if (spec.type === 'enum') {
+      input = document.createElement('select');
+      for (const option of spec.options) {
+        const el = document.createElement('option');
+        el.value = option; el.textContent = option;
+        input.appendChild(el);
+      }
+      input.addEventListener('change', () => { state.params[name] = input.value; scheduleRender(); });
+    } else {
+      input = document.createElement('input');
+      input.type = 'color';
+      input.addEventListener('input', () => { state.params[name] = input.value; scheduleRender(); });
+    }
+    input.id = 'ctl-' + name;
+    input.dataset.param = name;
+    row.appendChild(input);
+
+    const out = document.createElement('output');
+    out.dataset.out = name;
+    row.appendChild(out);
+
+    const target = spec.type === 'number' ? 'numbers' : spec.type === 'enum' ? 'enums' : 'colors';
+    $(target).appendChild(row);
+  }
+}
+
+function download(filename, text, type) {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  const a = document.createElement('a');
+  a.href = url; a.download = filename; a.click();
+  URL.revokeObjectURL(url);
+}
+
+async function init() {
+  state.schema = await (await fetch('/api/schema')).json();
+  const presets = (await (await fetch('/api/presets')).json()).presets;
+  const select = $('preset');
+  for (const name of Object.keys(presets)) {
+    const el = document.createElement('option');
+    el.value = name; el.textContent = name;
+    select.appendChild(el);
+  }
+  select.addEventListener('change', () => {
+    state.params = { ...presets[select.value] };
+    scheduleRender();
+  });
+  $('random').addEventListener('click', async () => {
+    const result = await post('/api/random', { seed: $('seed').value || 'hm4' });
+    state.params = result.params;
+    scheduleRender();
+  });
+  $('download-svg').addEventListener('click', () => download('avatar.svg', state.svg, 'image/svg+xml'));
+  $('download-json').addEventListener('click', () =>
+    download('recipe.json', JSON.stringify(state.recipe, null, 2), 'application/json'));
+
+  state.params = { ...presets.classic };
+  buildControls();
+  await render();
+}
+
+init().catch((error) => { $('status').textContent = error.message; });
+</script>
+</body>
+</html>
