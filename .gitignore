@@ -1,0 +1,6 @@
+node_modules/
+*.log
+.DS_Store
+/avatar.svg
+/sheet.svg
+/recipe.json
